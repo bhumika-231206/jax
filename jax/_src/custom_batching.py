@@ -129,8 +129,10 @@ class custom_vmap:
         inputs to the function, specifying whether each argument is batched,
         and (3) the batched arguments. It should return a tuple of the batched
         output and a pytree of booleans with the same structure as the output,
-        specifying whether each output element is batched. See the documentation
-        for :py:func:`jax.custom_batching.custom_vmap` for some examples.
+        specifying whether each output element is batched. Mapped hijax
+        values must use their type's leading-axis mapping specification.
+        See the documentation for :py:func:`jax.custom_batching.custom_vmap`
+        for some examples.
 
     Returns:
       This method passes the rule through, returning ``vmap_rule`` unchanged.
@@ -222,8 +224,13 @@ def check_vmap_rule_trees(rule, original_out_tree, out_tree, out_batched_tree):
 def maybe_bdim_at_front(x, bdim):
   if bdim is None:
     return x
-  else:
+  elif type(bdim) is int:
     return util.moveaxis(x, bdim, 0)
+  elif bdim == core.typeof(x).leading_axis_spec():
+    return x
+  else:
+    raise NotImplementedError(
+        "custom_vmap does not support non-leading mapping specs for hijax values")
 
 # Like batching.batch except (a) not curried and (b) returns inferred output
 # axes instead of accepting and matching a given spec of output axes. Assumes
@@ -242,9 +249,13 @@ def custom_vmap_impl(*args, call, rule, in_tree, out_tree):
   return core.jaxpr_as_fun(call)(*args)
 
 
-def custom_vmap_batching(args_flat, dims, *, call, rule, in_tree, out_tree):
-  del call
-  axis_size, = {x.shape[d] for x, d in zip(args_flat, dims) if d is not None}
+def custom_vmap_batching(axis_data, args_flat, dims, *, call, rule, in_tree,
+                         out_tree):
+  if all(d is None for d in dims):
+    outs = custom_vmap_p.bind(*args_flat, call=call, rule=rule, in_tree=in_tree,
+                             out_tree=out_tree)
+    return outs, [None] * len(outs)
+  axis_size = axis_data.size
   args_flat = map(maybe_bdim_at_front, args_flat, dims)
   flat_in_batched = [d is not None for d in dims]
 
@@ -254,7 +265,8 @@ def custom_vmap_batching(args_flat, dims, *, call, rule, in_tree, out_tree):
   flat_outs, tree1 = tree_flatten(out)
   flat_out_batched, tree2 = tree_flatten(out_batched)
   check_vmap_rule_trees(rule, out_tree, tree1, tree2)
-  flat_out_dims = [0 if b else None for b in flat_out_batched]
+  flat_out_dims = [core.typeof(x).leading_axis_spec() if b else None
+                   for x, b in zip(flat_outs, flat_out_batched)]
   return flat_outs, flat_out_dims
 
 
@@ -271,10 +283,12 @@ def custom_vmap_jvp(primals, tangents, *,
     in_batched_ps, in_batched_ts = in_batched
 
     mutually_batched = tree_map(operator.and_, in_batched_ps, in_batched_ts)
-    extra_batched_ps = tree_map(lambda pb, tb: 0 if pb and not tb else None,
-                                in_batched_ps, in_batched_ts)
-    extra_batched_ts = tree_map(lambda pb, tb: 0 if tb and not pb else None,
-                                in_batched_ps, in_batched_ts)
+    extra_batched_ps = tree_map(
+        lambda pb, tb, p: core.typeof(p).leading_axis_spec()
+        if pb and not tb else None, in_batched_ps, in_batched_ts, primals)
+    extra_batched_ts = tree_map(
+        lambda pb, tb, t: core.typeof(t).leading_axis_spec()
+        if tb and not pb else None, in_batched_ps, in_batched_ts, tangents)
 
     flat_ps_ts, tree_ps_ts = tree_flatten((primals, tangents))
     flat_extra_batched_ps_ts, tree_ps_ts2 = tree_flatten(
@@ -347,7 +361,7 @@ custom_vmap_p = core.Primitive('custom_vmap_call')
 custom_vmap_p.multiple_results = True
 custom_vmap_p.def_impl(custom_vmap_impl)
 custom_vmap_p.def_effectful_abstract_eval(custom_vmap_abstract_eval)
-batching.primitive_batchers[custom_vmap_p] = custom_vmap_batching
+batching.fancy_primitive_batchers[custom_vmap_p] = custom_vmap_batching
 ad.primitive_jvps[custom_vmap_p] = custom_vmap_jvp
 mlir.register_lowering(
     custom_vmap_p,

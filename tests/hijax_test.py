@@ -1014,6 +1014,123 @@ class HijaxTest(jtu.JaxTestCase):
                    out_axes=TupSpec((0, 0)), axis_size=3)(tup)
     self.assertAllClose(out.elts, tup.elts)
 
+  @parameterized.parameters(False, True)
+  def test_tuple_custom_vmap(self, jit):
+    tup = make_tup(jnp.arange(6.).reshape(3, 2), jnp.arange(3.))
+    x = jnp.arange(6.).reshape(2, 3)
+    shared = jnp.array(7.)
+    spec = TupSpec((0, 0))
+
+    @jax.custom_batching.custom_vmap
+    def f(tup, x, shared):
+      return tup, x, shared
+
+    @f.def_vmap
+    def rule(axis_size, in_batched, tup, x, shared):
+      self.assertEqual(axis_size, 3)
+      self.assertEqual(in_batched, [True, True, False])
+      self.assertEqual(x.shape, (3, 2))
+      return (tup, x + 1, shared), (True, True, False)
+
+    g = jax.vmap(f, in_axes=(spec, 1, None), out_axes=(spec, 1, None))
+    if jit:
+      g = jax.jit(g)
+    out_tup, out_x, out_shared = g(tup, x, shared)
+    self.assertAllClose(out_tup.elts, tup.elts)
+    self.assertAllClose(out_x, x + 1)
+    self.assertAllClose(out_shared, shared)
+
+  @parameterized.parameters(False, True)
+  def test_tuple_custom_vmap_only_hijax_argument(self, jit):
+    tup = make_tup(jnp.arange(6.).reshape(3, 2), jnp.arange(3.))
+    spec = TupSpec((0, 0))
+
+    @jax.custom_batching.custom_vmap
+    def f(tup):
+      return tup
+
+    @f.def_vmap
+    def rule(axis_size, in_batched, tup):
+      self.assertEqual(axis_size, 3)
+      self.assertEqual(in_batched, [True])
+      return tup, True
+
+    g = jax.vmap(f, in_axes=(spec,), out_axes=spec, axis_size=3)
+    if jit:
+      g = jax.jit(g)
+    self.assertAllClose(g(tup).elts, tup.elts)
+
+  def test_tuple_custom_vmap_hijax_output(self):
+    @jax.custom_batching.custom_vmap
+    def f(x):
+      return make_tup(x, x)
+
+    @f.def_vmap
+    def rule(axis_size, in_batched, x):
+      self.assertEqual(in_batched, [True])
+      return make_tup(x, 2 * x), True
+
+    x = jnp.arange(3.)
+    out = jax.vmap(f, out_axes=TupSpec((0, 0)))(x)
+    self.assertAllClose(out.elts, (x, 2 * x))
+
+  @parameterized.parameters((True, True), (True, False), (False, True))
+  def test_tuple_custom_vmap_jvp(self, primal_batched, tangent_batched):
+    @jax.custom_batching.custom_vmap
+    def f(tup):
+      return tup
+
+    @f.def_vmap
+    def rule(axis_size, in_batched, tup):
+      return tup, in_batched[0]
+
+    spec = TupSpec((0, 0))
+    axes = (spec if primal_batched else None,
+            spec if tangent_batched else None)
+    primal = jnp.arange(3.) if primal_batched else jnp.array(1.)
+    tangent = jnp.arange(3.) + 1 if tangent_batched else jnp.array(2.)
+    p = make_tup(primal, 2 * primal)
+    t = make_tup(tangent, 2 * tangent)
+    g = jax.vmap(lambda p, t: jax.jvp(f, (p,), (t,)),
+                 in_axes=axes, out_axes=axes, axis_size=3)
+    out_p, out_t = g(p, t)
+    self.assertAllClose(out_p.elts, p.elts)
+    self.assertAllClose(out_t.elts, t.elts)
+
+  def test_tuple_custom_vmap_unmapped_hijax_argument(self):
+    tup = make_tup(jnp.array(1.), jnp.array(2.))
+
+    @jax.custom_batching.custom_vmap
+    def f(tup, x):
+      return tup, x
+
+    @f.def_vmap
+    def rule(axis_size, in_batched, tup, x):
+      self.assertEqual(in_batched, [False, True])
+      return (tup, x + 1), (False, True)
+
+    x = jnp.arange(3.)
+    out_tup, out_x = jax.vmap(f, in_axes=(None, 0),
+                             out_axes=(None, 0))(tup, x)
+    self.assertAllClose(out_tup.elts, tup.elts)
+    self.assertAllClose(out_x, x + 1)
+
+  def test_tuple_custom_vmap_nonleading_axis(self):
+    tup = make_tup(jnp.ones((2, 3)), jnp.ones((2, 3)))
+    spec = TupSpec((1, 1))
+
+    @jax.custom_batching.custom_vmap
+    def f(tup):
+      return tup
+
+    @f.def_vmap
+    def rule(axis_size, in_batched, tup):
+      self.fail("The rule should not run for unsupported mapping specs")
+
+    with self.assertRaisesRegex(NotImplementedError,
+                                "custom_vmap.*non-leading"):
+      jax.vmap(f, in_axes=(spec,), out_axes=spec, axis_size=3)(tup)
+
   def test_tuple_vmap_of_jit(self):
     # https://github.com/jax-ml/jax/issues/38125
     tup = make_tup(jnp.arange(3.), jnp.arange(3.))
